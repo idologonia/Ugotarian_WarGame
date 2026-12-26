@@ -13,6 +13,8 @@ with sync_playwright() as p:
     pg.click('[data-act=form]'); pg.wait_for_timeout(200)
     print('queue', pg.evaluate('()=>window.__state.formations.length'))
     pg.screenshot(path=out('b1_form.png'), full_page=False)
+    # чорний ринок є лише в повстанців (у СВ — торгівля з РФ)
+    pg.click('#btnEndPhase'); pg.click('#btnBeginPhase'); pg.wait_for_timeout(200)
     pg.click('#btnEco'); pg.wait_for_timeout(200); pg.select_option('#bmItem','НСВ «Утьос»'); pg.click('#bmBuy'); pg.wait_for_timeout(200)
     pg.screenshot(path=out('b2_market.png'))
     print('orders', pg.evaluate('()=>window.__state.market.length'))

@@ -15,6 +15,9 @@ const UI = (() => {
   let intensity = 'normal';
   let report = null;                 // звіт бою для показу
   let leftTab = 'own';               // own | intel
+  let onlyIdle = false;              // список сил: лише підрозділи без наказу
+  const waiting = new Map();         // id → година, на яку підрозділ свідомо лишили чекати
+  const folds = { state: true };     // відкриті розділи картки підрозділу
   let handover = true;               // екран передачі ходу
   let viewFaction = null;            // чиїми очима показуємо карту (null — фракція поточної фази)
   let botBusy = false, botTimer = null;
@@ -609,11 +612,34 @@ const UI = (() => {
     }
   }
 
+  // Зони контролю противника (режим руху): штрихування гексів, де крок коштує більше
+  function drawZoc(g) {
+    const u = selectedId != null ? Engine.unitById(state, selectedId) : null;
+    const zoc = u && Tactics.zocFor(state, u, 'move');
+    if (!zoc) return;
+    const s = view.s;
+    ctx.strokeStyle = 'rgba(179,38,30,0.85)'; ctx.lineWidth = Math.max(1.2, s * 0.09);
+    ctx.beginPath();
+    for (const i of zoc) {
+      const cc = g.center(i); const [x, y] = toScreen(cc.x, cc.y);
+      if (x < -s || y < -s || x > cw + s || y > ch + s) continue;
+      for (const k of [-0.4, 0, 0.4]) { ctx.moveTo(x + (k - 0.3) * s, y + 0.5 * s); ctx.lineTo(x + (k + 0.3) * s, y - 0.5 * s); }
+    }
+    ctx.stroke();
+  }
+  function assaultTargets(u) { return visibleEnemies().filter(e => !Tactics.assaultReason(state, u, e)); }
+
   // Ворожі цілі, доступні вибраному підрозділу в режимі атаки
   function drawTargets(g) {
-    if (mode !== 'attack') return;
+    if (mode === 'move') return drawZoc(g);
+    if (mode !== 'attack' && mode !== 'assault') return;
     const u = Engine.unitById(state, selectedId);
     if (!u) return;
+    if (mode === 'assault') {
+      ctx.strokeStyle = '#b3261e'; ctx.lineWidth = Math.max(3, view.s * 0.16);
+      for (const e of assaultTargets(u)) { const cc = g.center(e.idx); const [x, y] = toScreen(cc.x, cc.y); hexPath(x, y, view.s * 0.9); ctx.stroke(); }
+      return;
+    }
     const indirect = Combat.hasIndirect(u);
     const rangeHex = Math.floor(Combat.maxRange(u, indirect) / CONFIG.hexMeters);
     const targets = new Set();
@@ -821,6 +847,13 @@ const UI = (() => {
         ctx.fillStyle = u.order && u.order.status !== 'active' ? '#e0766a' : u.stance === 'defend' ? '#9fd27a' : u.stance === 'observe' ? '#8fc6ff' : '#ffd23f';
         ctx.beginPath(); ctx.moveTo(x + w, y + h); ctx.lineTo(x + w - h * 0.45, y + h); ctx.lineTo(x + w, y + h - h * 0.45); ctx.fill();
       }
+      // стан, що змінює можливості: притиснутий вогнем / без постачання
+      const alarm = Tactics.isPinned(u) ? ['!', '#b3261e'] : Tactics.isolationStage(u) ? ['⊘', '#8a5a00'] : null;
+      if (alarm && view.s >= 12) {
+        const r = Math.max(5, view.s * 0.24);
+        ctx.fillStyle = alarm[1]; ctx.beginPath(); ctx.arc(x, y + h, r, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#fff'; ctx.font = `700 ${Math.max(8, view.s * 0.34)}px 'IBM Plex Mono', monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(alarm[0], x, y + h + 0.5);
+      }
       if (u.carrying && u.carrying.length && view.s >= 10) {
         const n = Transport.load(state, u);
         const bw = Math.max(14, view.s * 0.8), bh = Math.max(9, view.s * 0.42);
@@ -841,7 +874,7 @@ const UI = (() => {
     zoneCache = null;
     invalidateBase();
     if (!handover) Logistics.refreshSupply(state, pf());
-    renderHandover(); renderTop(); renderBotbar(); renderLeft(); renderRight(); renderLog(); renderHexInfo(); renderHint(); redraw();
+    renderHandover(); renderTop(); renderBotbar(); renderLeft(); renderCmdbar(); renderRight(); renderLog(); renderHexInfo(); renderHint(); redraw();
     window.__state = state;
   }
 
@@ -912,6 +945,7 @@ const UI = (() => {
     $('btnEndPhase').textContent = state.campaign && state.campaign.over ? 'Кампанію завершено' : p === 2 ? 'Завершити годину ▸' : 'Завершити фазу ▸';
     $('btnEndPhase').disabled = !commandable() || !!(state.campaign && state.campaign.over);
     if (playMode() === 'spectate') $('btnEndPhase').textContent = 'Хід ботів';
+    else if (commandable()) { const n = idleUnits().length; if (n) $('btnEndPhase').textContent += ` · без наказу ${n}`; }
     const inc = handover ? 0 : Politics.incoming(state, pf()).length;
     $('btnPol').innerHTML = 'Політика' + (inc ? `<span class="badge">${inc}</span>` : '');
   }
@@ -924,10 +958,47 @@ const UI = (() => {
     if (u.order && u.order.status === 'contact') return { text: `Контакт! Рух зупинено → ${g.label(u.order.target)}`, cls: 'warn' };
     if (u.order) return { text: `${Engine.ORDER_NAMES[u.order.type]} → ${g.label(u.order.target)} (ще ${u.order.path.length})`, cls: '' };
     if (u.pendingOrder) return { text: `Відкладений: ${Engine.ORDER_NAMES[u.pendingOrder.type].toLowerCase()}${u.pendingOrder.target != null ? ' → ' + g.label(u.pendingOrder.target) : ''}`, cls: '' };
+    if (u.attackedTurn === state.time.turn) return { text: 'Вів бій цієї години', cls: '' };
+    if (Tactics.isPinned(u)) return { text: `Притиснутий вогнем (придушення ${Math.round(u.suppression)})`, cls: 'warn' };
     if (u.stance === 'defend') return { text: `Оборона${u.fort ? `, позиції ${u.fort}/${CONFIG.combat.fortMax}` : ''}`, cls: '' };
     if (u.stance === 'observe') return { text: 'Розвідка (спостереження)', cls: '' };
     if (u.stance === 'ambush') return { text: 'Засідка: чекає ціль', cls: '' };
+    if (waiting.get(u.id) === state.time.turn) return { text: 'Чекає (до наступної години)', cls: '' };
     return { text: 'Очікує наказу', cls: '' };
+  }
+
+  // Підрозділи, які ще можуть діяти цієї години, але наказу не мають
+  function isIdle(u) {
+    return Engine.canAct(u) && u.embarked == null && !u.order && !u.pendingOrder && u.stance === 'none' && !u.project
+      && u.mp > 1e-9 && !u.movedThisPhase && u.attackedTurn !== state.time.turn && waiting.get(u.id) !== state.time.turn;
+  }
+  function idleUnits() { const f = pf(); return state.units.filter(u => u.faction === f && isIdle(u)); }
+  // Наступний / попередній підрозділ без наказу; якщо таких немає — просто наступний
+  function cycleUnit(step) {
+    const all = groupedUnits().flatMap(x => x.units);
+    if (!all.length) return;
+    const at = all.findIndex(u => u.id === selectedId);
+    const idle = all.some(isIdle);
+    for (let k = 1; k <= all.length; k++) {
+      const u = all[(((at < 0 && step < 0 ? 0 : at) + step * k) % all.length + all.length) % all.length];
+      if (!idle || (isIdle(u) && u.id !== selectedId)) { selectUnit(u.id, true); return; }
+    }
+  }
+  function waitUnit() {
+    if (selectedId == null) return;
+    waiting.set(selectedId, state.time.turn);
+    if (idleUnits().length) cycleUnit(1); else renderAll();
+  }
+  const UNIT_GROUPS = [
+    ['Піхота й розвідка', u => ['inf_squad', 'inf_platoon', 'mg_team', 'at_team', 'recon', 'crew'].includes(u.type)],
+    ['Важка зброя', u => ['mortar', 'arty_team', 'ags_team', 'hmg_team'].includes(u.type)],
+    ['Техніка', u => !!CONFIG.unitTypes[u.type].vehicle],
+    ['Забезпечення', () => true]
+  ];
+  function groupedUnits() {
+    const f = pf(), out = UNIT_GROUPS.map(([name]) => ({ name, units: [] }));
+    for (const u of state.units) if (u.faction === f) out[UNIT_GROUPS.findIndex(([, t]) => t(u))].units.push(u);
+    return out.filter(x => x.units.length);
   }
 
   function renderLeft() {
@@ -950,15 +1021,21 @@ const UI = (() => {
     if (handover) { $('unitlist').innerHTML = ''; return; }
     const g = Engine.grid(state);
     if (leftTab === 'own') {
-      $('unitlist').innerHTML = own.map(u => {
+      const idleN = commandable() ? own.filter(isIdle).length : 0;
+      if (!idleN) onlyIdle = false;
+      const row = u => {
         const ut = CONFIG.unitTypes[u.type];
         const st2 = unitStatus(u);
-        return `<button type="button" class="urow${u.id === selectedId ? ' sel' : ''}" data-unit="${u.id}">
+        return `<button type="button" class="urow${u.id === selectedId ? ' sel' : ''}${idleN && isIdle(u) ? ' idle' : ''}" data-unit="${u.id}">
           <span class="ic" style="background:${FC[u.faction]};border-color:${FC[u.faction]}">${esc(ut.short.slice(0, 4))}</span>
           <span><span class="nm">${esc(u.name)}</span> <span class="st num">${g.label(u.idx)} · ${u.personnel.fit}/${u.personnel.assigned} · м${u.morale}${u.vehicle ? ` · ${Math.round(u.vehicle.fuel)} л${u.carrying && u.carrying.length ? ` · +${Transport.load(state, u)}` : ''}` : ''}</span><br><span class="st" style="${st2.cls ? 'color:var(--warn)' : ''}">${esc(st2.text)}</span></span>
           <span class="mp" title="Очки руху цієї години">${Engine.fmt(u.mp)}/${Engine.mpMax(u)}</span>
         </button>`;
-      }).join('') || '<p class="notice" style="padding:12px">Підрозділів не залишилося.</p>';
+      };
+      const filter = idleN ? `<div class="ufilter"><button type="button" class="mini toggle" data-act="onlyIdle" aria-pressed="${onlyIdle}">Без наказу: ${idleN}</button><button type="button" class="mini" data-act="nextIdle">Наступний <kbd>Tab</kbd></button></div>` : '';
+      $('unitlist').innerHTML = !own.length ? '<p class="notice" style="padding:12px">Підрозділів не залишилося.</p>'
+        : filter + groupedUnits().map(x => ({ name: x.name, units: onlyIdle ? x.units.filter(isIdle) : x.units })).filter(x => x.units.length)
+          .map(x => `<div class="ugroup"><span>${esc(x.name)}</span><span>${x.units.length}</span></div>${x.units.map(row).join('')}`).join('');
     } else if (leftTab === 'allies') {
       $('unitlist').innerHTML = allies.map(m => { const u = Engine.unitById(state, m.id); return `<button type="button" class="urow${m.id === selectedEnemy ? ' sel' : ''}" data-enemy="${m.id}">
           <span class="ic" style="background:${FC[m.faction]};border-color:${FC[m.faction]}">${esc(CONFIG.unitTypes[m.type].short.slice(0, 4))}</span>
@@ -1011,6 +1088,7 @@ const UI = (() => {
       retreat: preview && preview.ok ? 'Відступ у тил запропоновано: Enter — підтвердити, або клацніть інший гекс.' : 'Відступ: оберіть гекс. Маршрут обходитиме відомого противника.',
       attack: preview && preview.ok ? 'Клацніть ціль ще раз або Enter — відкрити вогонь. Esc — скасувати.' : (attackIsIndirect() ? 'Навісний вогонь: клацніть ціль у червоній зоні — відомого противника або будь-який гекс (вогонь по площі). Esc — скасувати.' : intensity === 'suppress' ? 'Вогонь на придушення: клацніть будь-який гекс у зоні вогню — відомого противника, застарілу позначку або просто ймовірну позицію. Esc — скасувати.' : 'Атака: оберіть ціль, обведену червоним. Esc — скасувати.')
     };
+    texts.assault = preview && preview.ok ? 'Клацніть ціль ще раз або Enter — штурмувати. Esc — скасувати.' : 'Штурм: оберіть противника в сусідньому гексі. Якщо він відійде, підрозділ займе його позицію. Esc — скасувати.';
     texts.uav = `${CONFIG.air.uav.name}: клацніть район вильоту — коло показує зону спостереження (${CONFIG.air.uav.radius} гекс.). Esc — скасувати.`;
     if (mode && !handover) { el.hidden = false; el.textContent = texts[mode]; } else el.hidden = true;
   }
@@ -1024,17 +1102,95 @@ const UI = (() => {
     else if (selectedEnemy != null) parts.push(enemyCard(selectedEnemy));
     if (selectedHex >= 0) parts.push(hexCard(selectedHex));
     if (!u && selectedEnemy == null && selectedHex < 0 && !report) {
-      parts.push(`<div class="sec"><h3>Вибір</h3><p class="notice">Клацніть свій підрозділ на карті або в списку ліворуч, щоб відкрити його картку та віддати наказ. Права кнопка по гексу — швидкий маршрут, по ворогу — атака.</p></div>`);
+      parts.push(`<div class="sec"><h3>Вибір</h3><p class="notice">Клацніть свій підрозділ на карті або в списку ліворуч, щоб відкрити його картку та віддати наказ. Права кнопка по гексу — швидкий маршрут, по ворогу — атака.</p>
+        <p class="notice"><kbd>Tab</kbd> — наступний підрозділ без наказу, <kbd>1</kbd>–<kbd>0</kbd> — накази, <kbd>H</kbd> — довідка й усі клавіші.</p></div>`);
     }
     $('right').innerHTML = parts.join('');
   }
 
   function reportHtml(R) {
-    const head = R.kind === 'indirect' ? `Мінометний вогонь: ${esc(R.attacker)} → ${esc(R.defender)}` : R.kind === 'suppress' ? `Вогонь на придушення: ${esc(R.attacker)} → ${esc(R.defender)}` : `Бій: ${esc(R.attacker)} → ${esc(R.defender)}`;
+    const head = R.kind === 'indirect' ? `Мінометний вогонь: ${esc(R.attacker)} → ${esc(R.defender)}` : R.kind === 'suppress' ? `Вогонь на придушення: ${esc(R.attacker)} → ${esc(R.defender)}` : `${R.steps.some(s => /^7/.test(s.title)) ? 'Штурм' : 'Бій'}: ${esc(R.attacker)} → ${esc(R.defender)}`;
     return `<div class="sec report"><div class="rep-head"><h3>Звіт бою · ${esc(R.time)}</h3><button type="button" data-act="closeReport">Закрити</button></div>
       <p class="rep-title">${head}</p>
       ${R.steps.map(s => `<div class="rep-step"><h4>${esc(s.title)}</h4>${s.lines.map(l => `<p>${esc(l)}</p>`).join('')}</div>`).join('')}
     </div>`;
+  }
+
+  // Накази з гарячими клавішами. Цифри однакові в українській і латинській розкладці.
+  const COMMANDS = [
+    ['move', 'Рух', '1'], ['attack', 'Атака', '2'], ['assault', 'Штурм', '3'], ['defend', 'Оборона', '4'],
+    ['ambush', 'Засідка', '5'], ['observe', 'Розвідка', '6'], ['retreat', 'Відступ', '7'], ['deploy', 'Розгорнути', '8'],
+    ['resupply', 'Поповнити', '9'], ['cancel', 'Скасувати наказ', '0']
+  ];
+  // Доступність наказу: null — кнопки немає; { why } — недоступний із причиною
+  function commandState(u, act) {
+    const own = Object.entries(u.weapons).filter(([m, n]) => n > 0 && CONFIG.weapons[m]).map(([m]) => CONFIG.weapons[m]);
+    const dead = !Engine.canAct(u) ? 'Підрозділ розсіяний.' : u.embarked != null && act !== 'attack' ? 'Підрозділ у машині.' : null;
+    const fought = u.attackedTurn === state.time.turn ? 'Підрозділ уже вів бій цієї години.' : null;
+    switch (act) {
+      case 'assault': {
+        if (!Tactics.canAssaultType(u)) return null;
+        const why = dead || fought || Tactics.assaultReason(state, u, null) || (assaultTargets(u).length ? null : 'Немає видимого противника в сусідньому гексі.');
+        return { why, on: mode === 'assault' };
+      }
+      case 'ambush': return own.some(w => !w.indirect) ? { why: dead, on: u.stance === 'ambush' } : null;
+      case 'attack': return own.length ? { why: dead || fought, on: mode === 'attack' } : null;
+      case 'deploy': return Combat.needsDeploy(u) && !u.vehicle && !u.deployed ? { why: dead } : null;
+      case 'resupply': return Logistics.resupplyReason(state, u) || (Logistics.supplyLevel(u) >= 0.999 && !u.vehicle && !u.isolated) ? null : { why: dead };
+      case 'cancel': return u.order || u.pendingOrder || u.stance !== 'none' || u.project ? { why: null } : null;
+      case 'defend': case 'observe': return { why: dead, on: u.stance === act };
+      default: return { why: dead, on: mode === act };
+    }
+  }
+  async function runCommand(cmd) {
+    const u = selectedId != null ? Engine.unitById(state, selectedId) : null;
+    if (!u || u.faction !== pf() || !commandable()) return;
+    const st = commandState(u, cmd);
+    if (!st) return;
+    if (st.why) { toast(st.why, true); return; }
+    switch (cmd) {
+      case 'move': case 'attack': case 'retreat': setMode(cmd); break;
+      case 'assault': {
+        setMode('assault');
+        const t = mode === 'assault' ? assaultTargets(u) : [];
+        if (t.length === 1) doAttackPreview({ unitId: t[0].id });   // ціль одна — одразу прогноз
+        break;
+      }
+      case 'defend': case 'observe': case 'ambush': stance(cmd); break;
+      case 'cancel': cancelOrder(); break;
+      case 'deploy': act(await Engine.deploy(state, selectedId), 'Зброю розгорнуто.'); break;
+      case 'resupply': { const r = await Logistics.resupply(state, selectedId); act(r, r.ok ? 'Поповнено: ' + r.text : ''); break; }
+    }
+  }
+  const range = r => r[0] === r[1] ? String(r[0]) : `${r[0]}–${r[1]}`;
+  const VERDICT = { good: 'на вашу користь', even: 'рівний бій', bad: 'невигідно' };
+  function forecastHtml(p) {
+    const fc = Tactics.forecast(state, p);
+    if (!fc) return '';
+    const side = x => `<b>${range(x.cas)}</b> ос.${x.cond[1] ? ` · техніка <b>−${range(x.cond)}%</b>` : ''}`;
+    return `<div class="fc"><span>Втрати ворога</span><span>${side(fc.enemy)}</span><span class="fc-v ${fc.verdict || ''}">${fc.verdict ? VERDICT[fc.verdict] : ''}</span>
+      ${fc.own ? `<span>Ваші втрати</span><span>${side(fc.own)}</span><span class="muted">${fc.rough ? 'оцінка: дані про ворога неповні' : ''}</span>` : ''}</div>`;
+  }
+  function renderCmdbar() {
+    const el = $('cmdbar');
+    const u = !handover && selectedId != null ? Engine.unitById(state, selectedId) : null;
+    if (!u || u.faction !== pf() || !commandable()) { el.hidden = true; el.innerHTML = ''; return; }
+    el.hidden = false;
+    const p = preview && preview.ok && preview.unitId === u.id ? preview : null;
+    const chips = [Tactics.isPinned(u) ? '<span class="chip warn">притиснутий</span>' : '', Tactics.isolationStage(u) ? `<span class="chip warn">без постачання ${u.isolated} год</span>` : ''].join('');
+    const head = `<div class="cb-head"><b>${esc(u.name)}</b><span class="num">ОР ${Engine.fmt(u.mp)}/${Engine.mpMax(u)} · мораль ${u.morale} · БК ${Math.round(Logistics.supplyLevel(u) * 100)}%</span>${chips}</div>`;
+    if (p) {
+      const g = Engine.grid(state);
+      const what = p.path ? `${Engine.ORDER_NAMES[p.kind]} → ${g.label(p.target)} · ${Engine.fmt(p.total)} ОР · ${p.hours} год${p.pending ? ' (з наступної години)' : ''}` : `${p.assault ? 'Штурм' : 'Вогонь'} → ${g.label(p.hex)} · ${p.meters} м · ${p.ammoText}`;
+      el.innerHTML = `${head}<div class="cb-head">${esc(what)}</div>${p.path ? '' : forecastHtml(p)}${!p.path && !p.assault ? intensityRow() : ''}
+        <div class="cb-row"><button type="button" class="primary" data-act="${p.path ? 'confirm' : 'fire'}">${p.path ? 'Підтвердити' : p.assault ? 'Штурмувати' : 'Відкрити вогонь'} <kbd>Enter</kbd></button><button type="button" data-act="discard">Скасувати <kbd>Esc</kbd></button></div>`;
+      return;
+    }
+    const btns = COMMANDS.map(([act, name, key]) => {
+      const st = commandState(u, act);
+      return st ? `<button type="button" class="${st.on ? 'primary' : ''}" data-act="${act}" ${st.why ? 'disabled' : ''} title="${esc(st.why || name)}">${name} <kbd>${key}</kbd></button>` : '';
+    }).join('');
+    el.innerHTML = `${head}<div class="cb-row">${btns}${isIdle(u) ? '<button type="button" data-act="wait" title="Не нагадувати про цей підрозділ цієї години">Чекати <kbd>N</kbd></button>' : ''}</div>${mode === 'attack' ? intensityRow() : ''}`;
   }
 
   function orderButtons(u) {
@@ -1042,27 +1198,12 @@ const UI = (() => {
       const v = Engine.unitById(state, u.embarked);
       return `<div class="orders">
         <button type="button" data-act="disembark">Висадка</button>
-        <button type="button" class="${mode === 'attack' ? 'primary' : ''}" data-act="attack">Атака з машини</button>
       </div>
-      ${intensityRow()}
       <p class="notice">Підрозділ їде в ${esc(v ? v.name : 'машині')}. Рухом керує машина; з машини пасажири стріляють з ефективністю ×${CONFIG.transport.passengerFireMult}. Висадка займає ${CONFIG.transport.boardShare * 100}% години.</p>`;
     }
-    const dis = !Engine.canAct(u);
-    const hasOrder = u.order || u.pendingOrder || u.stance !== 'none';
-    const canAmbush = Object.entries(u.weapons).some(([m, n]) => n > 0 && CONFIG.weapons[m] && !CONFIG.weapons[m].indirect);
-    const b = (act, label, on, extra = '') => `<button type="button" class="${on ? 'primary' : ''}" data-act="${act}" ${dis ? 'disabled' : ''} ${extra}>${label}</button>`;
-    return `<div class="orders">
-      ${b('move', 'Рух', mode === 'move')}
-      ${b('attack', 'Атака', mode === 'attack')}
-      ${b('defend', 'Оборона', u.stance === 'defend')}
-      ${b('retreat', 'Відступ', mode === 'retreat')}
-      ${b('observe', 'Розвідка', u.stance === 'observe')}
-      ${canAmbush ? b('ambush', 'Засідка', u.stance === 'ambush') : ''}
-      ${u.vehicle ? `<button type="button" data-act="abandon" ${Transport.abandonReason(state, u) ? 'disabled title="' + esc(Transport.abandonReason(state, u)) + '"' : ''}>Залишити машину</button>` : ''}
-      <button type="button" data-act="cancel" ${hasOrder ? '' : 'disabled'}>Скасувати наказ</button>
-    </div>
+    return `${u.vehicle ? `<div class="orders"><button type="button" data-act="abandon" ${Transport.abandonReason(state, u) ? 'disabled title="' + esc(Transport.abandonReason(state, u)) + '"' : ''}>Залишити машину</button></div>` : ''}
     ${u.stance === 'ambush' ? '<p class="notice">Чекає ціль: першою помітить і відкриє вогонь по ворогу, що ввійде в межі прямого вогню, поки сам лишається невиявленим. Рух або будь-яка дія скасовує засідку.</p>' : ''}
-    ${intensityRow()}
+    ${u.stance === 'defend' ? '<p class="notice">Оборона: раз на годину обстріляє противника, що маневрує за 1–2 гекси, не витрачаючи своєї атаки.</p>' : ''}
     ${deployHtml(u)}
     ${engHtml(u)}
     ${mountHtml(u)}
@@ -1225,6 +1366,10 @@ const UI = (() => {
     return `<div class="subsec"><h4>Реорганізація · ${CONFIG.organization.actionShare * 100}% години</h4>${parts.join('')}</div>`;
   }
 
+  // Згортний розділ картки: стан пам’ятається, поки відкрита сторінка
+  function fold(key, title, short, html) {
+    return `<details class="sec" data-fold="${key}" ${folds[key] ? 'open' : ''}><summary>${title}${short ? `<span>${esc(short)}</span>` : ''}</summary>${html}</details>`;
+  }
   function unitCard(u) {
     const g = Engine.grid(state);
     const ut = CONFIG.unitTypes[u.type];
@@ -1264,7 +1409,8 @@ const UI = (() => {
         <dt>Укриття</dt><dd>${Math.round(Combat.coverOf(state, u) * 100)}%${u.fort ? `, позиції ${u.fort}/${CONFIG.combat.fortMax}` : ''}</dd>
         <dt>Очки руху</dt><dd>${Engine.fmt(u.mp)} / ${ut.mp} за год</dd>
         <dt>Мораль</dt><dd>${u.morale} · ${esc(moraleBand(u.morale))}</dd>
-        <dt>Придушення</dt><dd>${Math.round(u.suppression)}</dd>
+        <dt>Придушення</dt><dd${Tactics.isPinned(u) ? ' class="bad"' : ''}>${Math.round(u.suppression)}${Tactics.isPinned(u) ? ' · притиснутий' : ''}</dd>
+        ${u.isolated ? `<dt>Без постачання</dt><dd${Tactics.isolationStage(u) ? ' class="bad"' : ''}>${u.isolated} год${Tactics.isolationStage(u) ? ` · вогонь ×${Engine.fmt(Tactics.supplyFireMult(u))}` : ` з ${CONFIG.tactics.isolation[0].hours} автономних`}</dd>` : ''}
         <dt>Досвід</dt><dd>${esc(CONFIG.experience[u.experience])} (${u.xp}${xpNext != null ? '/' + xpNext : ''})</dd>
         ${u.hero ? `<dt>Герой</dt><dd class="good">${esc(u.hero.name)} · +${CONFIG.combat.heroes.moraleBonus} моралі, +${Math.round((CONFIG.combat.heroes.fireMult - 1) * 100)}% до вогню, назавжди</dd>` : ''}
         <dt>Спостереження</dt><dd>${Intel.observeRange(state, u)} гекс. (${Intel.observeRange(state, u) * CONFIG.hexMeters} м)</dd>
@@ -1274,7 +1420,7 @@ const UI = (() => {
         <dt>Постачання</dt><dd>${esc(Logistics.supplyText(state, u, u.inSupply))}</dd>
         <dt>Зв’язок</dt><dd>${u.comm.connected ? 'є' : 'втрачено'}</dd>
       </dl><div class="moralebar"><i style="width:${u.morale}%"></i></div></div>
-      <div class="sec"><h3>Особовий склад</h3><dl class="kv">
+      ${fold('men', 'Особовий склад', `${p.fit}/${p.assigned}`, `<dl class="kv">
         <dt>За штатом</dt><dd>${p.assigned}</dd>
         <dt>Боєздатні</dt><dd>${p.fit}</dd>
         <dt>Поранені</dt><dd>${p.wounded}</dd>
@@ -1283,12 +1429,12 @@ const UI = (() => {
         <dt>Зниклі безвісти</dt><dd>${p.missing}</dd>
         <dt>Евакуйовані поранені</dt><dd>${p.evacuated || 0}</dd>
         <dt>Відстали</dt><dd>${p.straggling}</dd>
-      </dl></div>
-      <div class="sec"><h3>Озброєння</h3><ul class="list">${wl}</ul></div>
-      <div class="sec"><h3>Боєприпаси</h3><ul class="list">${al}</ul></div>
+      </dl>`)}
+      ${fold('weapons', 'Озброєння', '', `<ul class="list">${wl}</ul>`)}
+      ${fold('ammo', 'Боєприпаси', Math.round(Logistics.supplyLevel(u) * 100) + '%', `<ul class="list">${al}</ul>`)}
       ${cargoHtml(u)}
       ${veh}
-      <div class="sec"><h3>Останній доклад командуванню</h3><p class="notice">${lr ? `${Engine.timeLabel(lr)} · ${g.label(lr.idx)} · боєздатних ${lr.fit} · мораль ${lr.morale}` : 'Доповідей ще не було.'}</p></div>`;
+      ${fold('report', 'Останній доклад', '', `<p class="notice">${lr ? `${Engine.timeLabel(lr)} · ${g.label(lr.idx)} · боєздатних ${lr.fit} · мораль ${lr.morale}` : 'Доповідей ще не було.'}</p>`)}`;
   }
 
   function cargoHtml(u) {
@@ -1401,6 +1547,11 @@ const UI = (() => {
     </div>`;
   }
 
+  function modsHtml(p) {
+    const fc = Tactics.forecast(state, p);
+    if (!fc || !fc.mods.length) return '';
+    return `<ul class="mods">${fc.mods.map(m => `<li class="${m.good ? 'up' : 'down'}">${esc(m.text)}</li>`).join('')}</ul>`;
+  }
   function previewHtml(u) {
     if (!preview || preview.unitId !== u.id) return '';
     if (!preview.ok) return `<div class="route"><p class="notice bad">${esc(preview.reason)}</p></div>`;
@@ -1429,7 +1580,6 @@ const UI = (() => {
         <ul>${legs.join('')}</ul>
         <h3 style="margin:8px 0 4px">Ризики</h3>
         <ul>${p.risks.map(r => `<li>${esc(r)}</li>`).join('')}</ul>
-        <div class="orders"><button type="button" class="primary" data-act="confirm">Підтвердити наказ</button><button type="button" data-act="discard">Скасувати</button></div>
       </div>`;
     }
     const target = p.targetUnit != null ? knownRecord(p.targetUnit) : (p.marker || null);
@@ -1437,13 +1587,13 @@ const UI = (() => {
       <dl class="kv">
         <dt>Ціль</dt><dd>${esc(p.area ? `площа ${g.label(p.hex)} — противника не виявлено` : target ? target.label : 'гекс ' + g.label(p.hex))}</dd>
         <dt>Відстань</dt><dd>${p.dist} гекс. · ${p.meters} м</dd>
-        <dt>Вогонь</dt><dd>${p.area ? 'навісний по площі' : p.indirect ? 'навісний' : 'прямий'} · ${esc(CONFIG.combat.intensity[p.intensity].name.toLowerCase())}</dd>
+        <dt>Вогонь</dt><dd>${p.area ? 'навісний по площі' : p.indirect ? 'навісний' : 'прямий'} · ${esc(p.assault ? 'ближній штурм' : CONFIG.combat.intensity[p.intensity].name.toLowerCase())}</dd>
         <dt>Витрата</dt><dd>${esc(p.ammoText)}</dd>
       </dl>
+      ${modsHtml(p)}
       <ul>${p.weapons.map(w => `<li>${esc(w.model)} ×${w.n} (дальність ${w.range} м)</li>`).join('')}</ul>
       ${p.notes.length ? `<ul>${p.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
-      <p class="notice">Атака забирає решту години. Результат розраховується одразу й пояснюється у звіті бою.</p>
-      <div class="orders"><button type="button" class="primary" data-act="fire">Відкрити вогонь</button><button type="button" data-act="discard">Скасувати</button></div>
+      <p class="notice">Атака забирає решту години. Прогноз і кнопка вогню — на панелі під картою, розрахунок — у звіті бою.</p>
     </div>`;
   }
 
@@ -1616,7 +1766,7 @@ const UI = (() => {
     const m = knownRecord(id);
     if (!m) return;
     // у режимі атаки клік по ворогу — ціль
-    if (mode === 'attack' && selectedId != null) { doAttackPreview(m.visible ? { unitId: id } : { hex: m.idx }); return; }
+    if ((mode === 'attack' || mode === 'assault') && selectedId != null) { doAttackPreview(m.visible ? { unitId: id } : { hex: m.idx }); return; }
     selectedEnemy = id; selectedHex = m.idx;
     if (selectedId == null) mode = null;
     if (center) centerOn(m.idx);
@@ -1648,8 +1798,8 @@ const UI = (() => {
   }
 
   function doAttackPreview(target) {
-    mode = 'attack';
-    preview = Combat.previewAttack(state, selectedId, target, intensity, { suppress: intensity === 'suppress' });
+    if (mode !== 'assault') mode = 'attack';
+    preview = mode === 'assault' ? Combat.previewAssault(state, selectedId, target) : Combat.previewAttack(state, selectedId, target, intensity, { suppress: intensity === 'suppress' });
     if (preview.ok) preview.target = target;
     else toast(preview.reason, true);
     renderAll();
@@ -1673,14 +1823,15 @@ const UI = (() => {
   async function confirmAttack() {
     if (!preview || !preview.ok || preview.path) return;
     const pv = preview;
-    const r = await Combat.attack(state, pv.unitId, pv.target, pv.intensity, { suppress: pv.intensity === 'suppress' });
+    const r = pv.assault ? await Combat.assault(state, pv.unitId, pv.target) : await Combat.attack(state, pv.unitId, pv.target, pv.intensity, { suppress: pv.intensity === 'suppress' });
     if (!r.ok) { toast(r.reason, true); return; }
     report = r.report || null;
     const res = r.report && r.report.result;
     mode = null; preview = null;
     if (!Engine.unitById(state, selectedId)) { selectedId = null; }
     if (selectedEnemy != null && !knownRecord(selectedEnemy)) selectedEnemy = null;
-    if (res) toast(`Бій завершено: втрати ${res.lossA} / ${res.lossD}.`);
+    if (res) toast(`${pv.assault ? (res.advanced ? 'Штурм вдався, позицію зайнято' : 'Штурм: позицію не взято') : 'Бій завершено'}. Втрати: ваші ${res.lossA}, ворога ${res.lossD}.`);
+    const me = Engine.unitById(state, pv.unitId); if (me && selectedId === me.id) selectedHex = me.idx;
     renderAll();
     $('right').scrollTop = 0;
   }
@@ -1745,6 +1896,11 @@ const UI = (() => {
       if (!r.ok) toast(r.reason, true);
       else toast(r.lost ? `Виліт виконано (виявлено: ${r.seen}), але апарат втрачено.` : `Виліт: у районі виявлено противника — ${r.seen}.`, r.lost);
       renderAll();
+      return;
+    }
+    if (mode === 'assault' && sel) {
+      if (preview && preview.ok && !preview.path && preview.hex === i) { confirmAttack(); return; }
+      if (enemiesHere.length) doAttackPreview({ unitId: enemiesHere[0].id }); else toast('Оберіть видимого противника в сусідньому гексі.', true);
       return;
     }
     if (mode === 'attack' && sel) {
@@ -1821,13 +1977,55 @@ const UI = (() => {
     window.addEventListener('keydown', e => {
       if (!state || $('modalRoot').firstChild) { if (e.key === 'Escape') closeModal(); return; }
       if (!$('mainmenu').hidden) { if (e.key === 'Escape') closeMainMenu(); return; }
-      if (e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) return;
+      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
       if (handover) return;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); endPhase(); return; }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Escape') { mode = null; preview = null; renderAll(); }
       else if (e.key === 'Enter' && preview && preview.ok && commandable()) { e.preventDefault(); preview.path ? confirmMove() : confirmAttack(); }
       else if (e.key === '+' || e.key === '=') zoomAt(1.2);
       else if (e.key === '-') zoomAt(1 / 1.2);
+      else hotkey(e);
     });
+    // фокус лишаємо на карті, щоб пробіл і Enter працювали як команди, а не повторне натискання кнопки
+    $('cmdbar').addEventListener('pointerdown', e => { if (e.target.closest('button')) e.preventDefault(); });
+    $('right').addEventListener('toggle', e => { if (e.target.dataset && e.target.dataset.fold) folds[e.target.dataset.fold] = e.target.open; }, true);
+  }
+
+  // Клавіші — за фізичним положенням (e.code), тож працюють і в українській розкладці
+  const PAN = { ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0], ArrowUp: [0, -1], KeyW: [0, -1], ArrowDown: [0, 1], KeyS: [0, 1] };
+  function hotkey(e) {
+    const focus = document.activeElement;
+    const onControl = focus && focus !== document.body && focus !== canvas && !focus.closest('#cmdbar');
+    if (PAN[e.code]) {
+      if (onControl && e.code.startsWith('Arrow')) return;   // стрілки прокручують панель, що у фокусі
+      e.preventDefault();
+      const step = Math.max(60, Math.min(cw, ch) * 0.12) / view.s;
+      view.cx += PAN[e.code][0] * step; view.cy += PAN[e.code][1] * step; clampView(); redraw();
+      return;
+    }
+    const digit = /^(?:Digit|Numpad)(\d)$/.exec(e.code);
+    if (digit) { const c = COMMANDS.find(x => x[2] === digit[1]); if (c && !e.repeat) { e.preventDefault(); runCommand(c[0]); } return; }
+    if (e.repeat && e.code !== 'Tab') return;
+    switch (e.code) {
+      case 'Tab': if (onControl || !commandable()) return; e.preventDefault(); cycleUnit(e.shiftKey ? -1 : 1); break;
+      case 'Space': if (onControl) return; e.preventDefault(); $('btnCenter').click(); break;
+      case 'KeyN': if (commandable()) waitUnit(); break;
+      case 'KeyF': {
+        const ks = Object.keys(CONFIG.combat.intensity);
+        intensity = ks[(ks.indexOf(intensity) + 1) % ks.length];
+        toast('Вогонь: ' + CONFIG.combat.intensity[intensity].name.toLowerCase());
+        if (preview && preview.ok && !preview.path && !preview.assault) doAttackPreview(preview.target); else renderAll();
+        break;
+      }
+      case 'KeyZ': $('tglZones').click(); break;
+      case 'KeyG': $('tglGrid').click(); break;
+      case 'KeyC': $('tglControl').click(); break;
+      case 'KeyV': $('tglSupply').click(); break;
+      case 'KeyE': openEconomy(); break;
+      case 'KeyP': openPolitics(); break;
+      case 'KeyH': openHelp(); break;
+    }
   }
 
   function bindButtons() {
@@ -1860,6 +2058,7 @@ const UI = (() => {
     document.addEventListener('click', async e => {
       const t = e.target.closest('[data-unit],[data-enemy],[data-act],[data-ltab],[data-int]');
       if (!t || !state || handover) return;
+      if (COMMANDS.some(c => c[0] === t.dataset.act)) { if (!t.disabled) await runCommand(t.dataset.act); return; }
       if (t.dataset.unit) selectUnit(Number(t.dataset.unit), true);
       else if (t.dataset.enemy) selectEnemy(Number(t.dataset.enemy), true);
       else if (t.dataset.ltab) { leftTab = t.dataset.ltab; renderLeft(); }
@@ -1868,13 +2067,9 @@ const UI = (() => {
         if (preview && preview.ok && !preview.path) doAttackPreview(preview.target); else renderAll();
       }
       else switch (t.dataset.act) {
-        case 'move': setMode('move'); break;
-        case 'retreat': setMode('retreat'); break;
-        case 'attack': setMode('attack'); break;
-        case 'defend': stance('defend'); break;
-        case 'observe': stance('observe'); break;
-        case 'ambush': stance('ambush'); break;
-        case 'cancel': cancelOrder(); break;
+        case 'wait': waitUnit(); break;
+        case 'nextIdle': cycleUnit(1); break;
+        case 'onlyIdle': onlyIdle = !onlyIdle; renderLeft(); break;
         case 'confirm': confirmMove(); break;
         case 'fire': confirmAttack(); break;
         case 'closeReport': report = null; renderAll(); break;
@@ -1883,7 +2078,6 @@ const UI = (() => {
         case 'unloadOne': act(await Transport.disembark(state, Number(t.dataset.pid)), 'Висадку виконано.'); break;
         case 'unloadAll': act(await Transport.disembarkAll(state, selectedId), 'Усіх пасажирів висаджено.'); break;
         case 'split': { const r = await Transport.splitSquad(state, selectedId); act(r, 'Відділення виділено.'); break; }
-        case 'deploy': act(await Engine.deploy(state, selectedId), 'Зброю розгорнуто.'); break;
         case 'eng': act(await Field.startProject(state, selectedId, t.dataset.etype, Number(t.dataset.etarget)), 'Роботи розпочато.'); break;
         case 'mount': act(await Field.mount(state, selectedId, t.dataset.model), 'Зброю встановлено.'); break;
         case 'issueBinoculars': act(await Field.issueBinoculars(state, selectedId), 'Бінокль отримано.'); break;
@@ -1896,7 +2090,6 @@ const UI = (() => {
         case 'spy': { const r = await Politics.sendSpies(state, pf(), Number(t.dataset.sid)); act(r, r.ok ? (r.caught ? 'Диверсантів викрито — підтримка у пункті впала.' : (r.target ? `Диверсія вдалася: уражено «${r.target}».` : 'Диверсія відпрацьована.')) : ''); break; }
         case 'workshop': act(await Recruit.foundWorkshop(state, pf(), Number(t.dataset.sid)), 'Підпільну майстерню облаштовано.'); break;
         case 'form': { const ty = document.getElementById('formType' + t.dataset.fid); act(await Recruit.form(state, pf(), Number(t.dataset.fid), ty ? ty.value : 'inf_squad'), 'Формування розпочато.'); break; }
-        case 'resupply': { const r = await Logistics.resupply(state, selectedId); act(r, r.ok ? 'Поповнено: ' + r.text : ''); break; }
         case 'load': {
           const uid = Number(t.dataset.uidload);
           const preset = loadSel[uid] || 'ammo';
@@ -2395,7 +2588,20 @@ const UI = (() => {
     const units = Object.values(CONFIG.unitTypes).map(u => `<tr><td>${esc(u.name)}</td><td class="n">${u.personnel}</td><td>${esc(CONFIG.moveClassNames[u.move])}</td><td class="n">${u.mp}</td></tr>`).join('');
     const weapons = Object.entries(CONFIG.weapons).map(([n, w]) => `<tr><td>${esc(n)}</td><td class="n">${w.range}</td><td class="n">${w.accuracy}</td><td class="n">${w.fp}</td><td class="n">${w.at}</td><td class="n">${w.ammoPerHour}</td><td>${esc(w.spec)}</td></tr>`).join('');
     const C = CONFIG.combat, Dt = CONFIG.detection;
+    const K = CONFIG.tactics, pct = x => Math.round(x * 100) + '%';
+    const keys = COMMANDS.map(([, n, k]) => [k, n]).concat([['Tab', 'наступний без наказу (Shift — попередній)'], ['N', 'чекати: не нагадувати цієї години'], ['Enter', 'підтвердити наказ чи вогонь'], ['Esc', 'скасувати вибір'], ['Ctrl+Enter', 'завершити фазу'], ['F', 'інтенсивність вогню'],
+      ['WASD', 'рухати карту (або стрілки)'], ['+ −', 'масштаб'], ['Пробіл', 'до вибраного підрозділу'], ['Z', 'зони руху й вогню'], ['V', 'зона постачання'], ['C', 'контроль територій'], ['G', 'сітка'], ['E', 'економіка'], ['P', 'політика'], ['H', 'довідка']]);
     openModal('Довідка та параметри', `
+      <div><h3 style="margin:0 0 6px;font-size:13px">Клавіші</h3><div class="keys">${keys.map(([k, n]) => `<div><kbd>${k}</kbd><span>${esc(n)}</span></div>`).join('')}</div></div>
+      <div><h3 style="margin:0 0 6px;font-size:13px">Тактика</h3><ul>
+        <li><b>Прогноз бою</b>: перед вогнем видно очікувані втрати обох сторін. Він спирається лише на вашу розвідку; без точних даних це груба оцінка.</li>
+        <li><b>Зона контролю</b>: крок у гекс поруч із видимим бойовим підрозділом ворога коштує ще ${pct(K.zoc.extraShare)} годинних ОР. Розвідгрупа й наказ «Відступ» надбавки не платять. У режимі руху такі гекси заштриховано.</li>
+        <li><b>Перехресний вогонь</b>: якщо ваш підрозділ тримає ціль під прямим вогнем з іншого боку (кут від ${K.flank.minAngle}°, до ${K.flank.maxDist} гексів), вогонь ×${fmt(K.flank.fire)}, а окопи цілі діють наполовину.</li>
+        <li><b>Штурм</b>: піхота або МТ-ЛБ проти ворога в сусідньому гексі. Ваш вогонь ×${fmt(K.assault.attacker)}, вогонь оборони ×${fmt(K.assault.defender)}. Оборона, що програла, відходить із мораллю нижче ${K.assault.yieldMorale} або за переваги ${K.assault.yieldOdds}:1, і ви займаєте її гекс. Потрібна мораль від ${K.assault.minMorale}.</li>
+        <li><b>Реактивний вогонь</b>: наказ «Оборона» раз на годину обстрілює ворога, що маневрує за 1–${K.reaction.maxDist} гекси. Своєї атаки не витрачає; коли набоїв менше ${pct(K.reaction.minAmmo)}, мовчить.</li>
+        <li><b>Притиснутий</b> (придушення від ${K.pinned.at}): не штурмує, не прикриває фланг, на початку фази має половину ОР.</li>
+        <li><b>Без постачання</b>: ${K.isolation[0].hours} годин підрозділ діє на носимих запасах, далі ${K.isolation.map(x => `з ${x.hours} год вогонь ×${fmt(x.fire)}${x.morale ? ` і мораль −${x.morale} за годину` : ''}`).join(', ')}. Мораль при цьому не відновлюється. Рятує зона складу, поповнення на складі або видача запасів із вантажівки чи групи підносу.</li>
+      </ul></div>
       <div><h3 style="margin:0 0 6px;font-size:13px">Боти</h3><ul>
         <li>У меню (кнопка «Меню») для кожної фракції обирається, хто нею керує: людина, легкий або важкий бот.</li>
         <li><b>Легкий</b> іде до найближчого чужого пункту й стріляє в першого видимого ворога, не зважаючи на співвідношення сил.</li>

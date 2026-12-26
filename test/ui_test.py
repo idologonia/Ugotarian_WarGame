@@ -8,7 +8,7 @@ with sync_playwright() as p:
     pg=b.new_page(viewport={'width':1440,'height':880})
     pg.on('console', lambda m: errs.append(m.text) if m.type=='error' else None)
     pg.on('pageerror', lambda e: errs.append('PAGEERROR '+str(e)))
-    pg.goto(path); pg.wait_for_timeout(1500)
+    pg.goto(path); pg.wait_for_timeout(800); pg.click('#btnBeginPhase'); pg.wait_for_timeout(200)
     pg.screenshot(path=out('s1.png'))
     # select first unit in list
     pg.click('#unitlist .urow >> nth=0'); pg.wait_for_timeout(200)
@@ -40,7 +40,7 @@ with sync_playwright() as p:
     pg.click('[data-act=confirm]'); pg.wait_for_timeout(200)
     u0=pg.evaluate('()=>{const u=window.__state.units.find(x=>x.faction===0);return {idx:u.idx,mp:u.mp,order:!!u.order}}')
     print('after confirm',u0)
-    for _ in range(3): pg.click('#btnEndPhase'); pg.wait_for_timeout(150)
+    for _ in range(3): pg.click('#btnEndPhase'); pg.click('#btnBeginPhase'); pg.wait_for_timeout(150)
     t=pg.evaluate('()=>window.__state.time')
     print('time',t)
     pg.click('#btnSaves'); pg.wait_for_timeout(200)

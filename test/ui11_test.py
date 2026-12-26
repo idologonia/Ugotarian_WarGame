@@ -8,7 +8,7 @@ with sync_playwright() as p:
     pg.on('pageerror', lambda e: errs.append('PAGEERROR '+str(e)))
     pg.goto(path); pg.wait_for_timeout(800); pg.click('#btnBeginPhase'); pg.wait_for_timeout(200)
     info=pg.evaluate("""()=>{const s=window.__state;const g=Engine.grid(s);const mor=s.units.find(u=>u.faction===0&&u.type==='mortar');if(!mor.deployed)Engine.deploy(s,mor.id);
-      const z=Combat.fireZone(s,mor);const vil=[...z.hexes].find(i=>s.map.settlement[i]>0&&!s.units.some(u=>u.idx===i));
+      const z=Combat.fireZone(s,mor);const vil=[...z.hexes].find(i=>s.map.settlement[i]>=0&&!s.units.some(u=>u.idx===i));
       const e=s.units.find(u=>u.faction===1&&u.type==='inf_squad');e.idx=vil;Intel.update(s);
       for(let k=0;k<5;k++){mor.attackedTurn=-1;mor.ammo.m81=40;Combat.attack(s,mor.id,{hex:vil},'high');}
       UI.renderAll();return {vil,eid:e.id};}""")

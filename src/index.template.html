@@ -142,10 +142,42 @@ aside, #log { background: var(--panel); min-height: 0; min-width: 0; }
 
 .mapctl { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; gap: 4px; z-index: 2; }
 .mapctl button { background: var(--panel); min-width: 34px; font-size: 13px; padding: 5px 8px; }
+#mapfoot { position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 2; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: none; }
 #hexinfo {
-  position: absolute; left: 10px; bottom: 10px; z-index: 2; background: var(--panel); border: 1px solid var(--line);
-  padding: 5px 9px; font-size: 12px; font-family: var(--font-data); max-width: calc(100% - 20px); pointer-events: none;
+  background: var(--panel); border: 1px solid var(--line);
+  padding: 5px 9px; font-size: 12px; font-family: var(--font-data); max-width: 100%;
 }
+#hexinfo:empty { display: none; }
+/* Командна панель: накази вибраному підрозділу, поруч із картою */
+#cmdbar { pointer-events: auto; align-self: center; max-width: 100%; background: var(--panel); border: 1px solid var(--line); border-top: 3px solid var(--accent); padding: 7px 9px; display: flex; flex-direction: column; gap: 6px; }
+#cmdbar[hidden] { display: none; }
+.cb-head { display: flex; gap: 6px 12px; align-items: center; flex-wrap: wrap; font-size: 12.5px; }
+.cb-head b { font-size: 14px; }
+.cb-head .num { color: var(--muted); }
+.cb-row { display: flex; gap: 4px; flex-wrap: wrap; }
+.cb-row button { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 9px; }
+kbd { font: 500 10.5px var(--font-data); border: 1px solid color-mix(in srgb, currentColor 40%, transparent); border-radius: 2px; padding: 0 4px; opacity: 0.75; }
+@media (pointer: coarse) { .cb-row button { min-height: 40px; } .cb-row kbd, .cb-head kbd { display: none; } }
+/* Прогноз бою */
+.fc { display: grid; grid-template-columns: auto auto auto; gap: 2px 14px; justify-content: start; align-items: baseline; font-size: 13px; }
+.fc b { font-family: var(--font-data); font-variant-numeric: tabular-nums; }
+.fc-v { font-weight: 600; } .fc-v.good { color: var(--accent); } .fc-v.even { color: var(--warn); } .fc-v.bad { color: var(--bad); }
+.mods { list-style: none; margin: 6px 0; padding: 0; font-size: 12px; line-height: 1.45; }
+.mods .up::before { content: '▲ '; color: var(--accent); } .mods .down::before { content: '▼ '; color: var(--bad); }
+.route ul.mods { padding-left: 0; }
+/* Згортні розділи картки */
+details.sec > summary { cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; gap: 8px; list-style: none; }
+details.sec > summary::-webkit-details-marker { display: none; }
+details.sec > summary::after { content: '+'; font-family: var(--font-data); }
+details.sec[open] > summary { margin-bottom: 8px; }
+details.sec[open] > summary::after { content: '−'; }
+details.sec > summary span { margin-left: auto; text-transform: none; letter-spacing: 0; font-family: var(--font-data); font-weight: 500; color: var(--fg); }
+details.sec > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ugroup { display: flex; justify-content: space-between; padding: 7px 12px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-weight: 600; }
+.ufilter { display: flex; align-items: center; gap: 6px; padding: 7px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.urow.idle .ic { outline: 2px solid var(--warn); outline-offset: 1px; }
+.keys { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 3px 18px; font-size: 13px; }
+.keys div { display: flex; gap: 8px; align-items: baseline; } .keys kbd { min-width: 26px; text-align: center; opacity: 1; }
 #modehint {
   position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 2; background: var(--fg); color: var(--panel);
   padding: 5px 12px; font-size: 13px; border-radius: 2px; max-width: calc(100% - 120px); text-align: center;
@@ -341,12 +373,12 @@ button.mini { font-size: 12px; padding: 2px 8px; }
     <div id="botbar" hidden></div>
     <div class="spacer"></div>
     <div class="top-actions">
-      <button id="btnEndPhase" class="primary" type="button">Завершити фазу ▸</button>
+      <button id="btnEndPhase" class="primary" type="button" title="Ctrl+Enter">Завершити фазу ▸</button>
       <button id="btnSaves" type="button">Збереження</button>
       <button id="btnNew" type="button">Меню</button>
-      <button id="btnEco" type="button">Економіка</button>
-      <button id="btnPol" type="button">Політика</button>
-      <button id="btnHelp" type="button">Довідка</button>
+      <button id="btnEco" type="button" title="E">Економіка</button>
+      <button id="btnPol" type="button" title="P">Політика</button>
+      <button id="btnHelp" type="button" title="H">Довідка</button>
       <button id="btnChat" type="button" hidden>Чат</button>
     </div>
   </header>
@@ -362,14 +394,17 @@ button.mini { font-size: 12px; padding: 2px 8px; }
     <div class="mapctl">
       <button type="button" id="zoomIn" title="Наблизити (+)">＋</button>
       <button type="button" id="zoomOut" title="Віддалити (−)">−</button>
-      <button type="button" id="btnCenter" title="Центрувати на вибраному">◎</button>
-      <button type="button" class="toggle" id="tglControl" aria-pressed="true" title="Контроль територій">Контр.</button>
-      <button type="button" class="toggle" id="tglGrid" aria-pressed="true" title="Сітка гексів">Сітка</button>
-      <button type="button" class="toggle" id="tglSupply" aria-pressed="false" title="Зона автопостачання">Постач.</button>
-      <button type="button" class="toggle" id="tglZones" aria-pressed="true" title="Зони руху й вогню вибраного підрозділу">Зони</button>
+      <button type="button" id="btnCenter" title="Центрувати на вибраному (пробіл)">◎</button>
+      <button type="button" class="toggle" id="tglControl" aria-pressed="true" title="Контроль територій (C)">Контр.</button>
+      <button type="button" class="toggle" id="tglGrid" aria-pressed="true" title="Сітка гексів (G)">Сітка</button>
+      <button type="button" class="toggle" id="tglSupply" aria-pressed="false" title="Зона автопостачання (V)">Постач.</button>
+      <button type="button" class="toggle" id="tglZones" aria-pressed="true" title="Зони руху й вогню вибраного підрозділу (Z)">Зони</button>
     </div>
     <div id="modehint" hidden></div>
-    <div id="hexinfo"></div>
+    <div id="mapfoot">
+      <div id="hexinfo"></div>
+      <div id="cmdbar" role="toolbar" aria-label="Накази вибраному підрозділу" hidden></div>
+    </div>
     <div id="banner"></div>
   </main>
 

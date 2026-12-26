@@ -112,6 +112,7 @@ const Engine = (() => {
       danger = new Set();
       for (const h of knownForeignHexes(state, unit.faction)) for (let d = 0; d < 6; d++) { const n = g.neighbor(h, d); if (n >= 0) danger.add(n); }
     }
+    const zoc = Tactics.zocFor(state, unit, opts.avoidEnemy ? 'retreat' : 'move');   // зони контролю противника
     let minCost = Infinity;
     for (const v of Object.values(table)) if (v != null && v < minCost) minCost = v;
 
@@ -131,8 +132,9 @@ const Engine = (() => {
         if (n < 0 || closed[n]) continue;
         if (CONFIG.rules.blockForeignHexes && isBlocked(n)) continue;
         if (limit != null && n === target && ownCount(occ, n, unit.faction, unit.id) >= limit) continue;
-        const c = stepCost(state, cls, cur, d, n);
-        if (!isFinite(c) || c > maxStep) continue;
+        const base = stepCost(state, cls, cur, d, n);
+        if (!isFinite(base) || base > maxStep) continue;
+        const c = Tactics.withZoc(base, zoc, n, maxStep);
         const pen = danger && danger.has(n) ? 6 : 0;
         const ng = gs[cur] + c + pen;
         if (ng < gs[n] - 1e-9) {
@@ -147,7 +149,7 @@ const Engine = (() => {
     path.reverse();
     const costs = [];
     let prev = from, total = 0;
-    for (const i of path) { const c = stepCost(state, cls, prev, g.dirTo(prev, i), i); costs.push(c); total += c; prev = i; }
+    for (const i of path) { const c = Tactics.withZoc(stepCost(state, cls, prev, g.dirTo(prev, i), i), zoc, i, maxStep); costs.push(c); total += c; prev = i; }
     return { path, costs, total };
   }
 
@@ -173,6 +175,7 @@ const Engine = (() => {
     }
     budget = Math.min(budget, fuelCap);
     const blocked = CONFIG.rules.blockForeignHexes ? knownForeignHexes(state, unit.faction) : new Set();
+    const zoc = Tactics.zocFor(state, unit, 'move');
     const N = g.size;
     const gs = new Float64Array(N).fill(Infinity);
     const closed = new Uint8Array(N);
@@ -185,9 +188,9 @@ const Engine = (() => {
       for (let d = 0; d < 6; d++) {
         const n = g.neighbor(cur, d);
         if (n < 0 || closed[n] || blocked.has(n)) continue;
-        const c = stepCost(state, cls, cur, d, n);
-        if (!isFinite(c) || c > maxStep) continue;
-        const ng = gs[cur] + c;
+        const base = stepCost(state, cls, cur, d, n);
+        if (!isFinite(base) || base > maxStep) continue;
+        const ng = gs[cur] + Tactics.withZoc(base, zoc, n, maxStep);
         if (ng > budget + 1e-9) continue;
         if (ng < gs[n] - 1e-9) { gs[n] = ng; heap.push(ng, n); }
       }
@@ -273,6 +276,8 @@ const Engine = (() => {
     if (stale.size) risks.push(`Поблизу маршруту є ${stale.size} застаріла(і) позначка(и) противника.`);
     const unseen = res.path.filter(i => !Intel.hexObserved(state, u.faction, i)).length;
     if (unseen > res.path.length * 0.5) risks.push(`Понад половина маршруту (${unseen} гекс.) поза спостереженням — можлива зустріч із невиявленим противником.`);
+    const zocN = (z => z ? res.path.filter(i => z.has(i)).length : 0)(Tactics.zocFor(state, u, kind));
+    if (zocN) risks.push(`Зона контролю противника: ${zocN} гекс., кожен коштує ще +${fmt(mpMax(u) * CONFIG.tactics.zoc.extraShare)} ОР. Оборона поруч може відкрити реактивний вогонь.`);
     const bridges = res.path.filter(i => state.map.bridge[i]).length;
     if (bridges) risks.push(`Маршрут проходить через міст(и): ${bridges}. Мости — вузькі місця.`);
     const slow = res.path.filter(i => ['swamp', 'denseForest', 'mountains'].includes(terrainKey(state, i))).length;
@@ -428,13 +433,13 @@ const Engine = (() => {
   }
 
   // Гекси маршруту, які підрозділ ще пройде цієї години (за залишком ОР і пального)
-  function pathAheadThisHour(state, u, path) {
+  function pathAheadThisHour(state, u, path, zoc) {
     const g = grid(state), cls = moveClass(u);
     const out = [];
     let mp = u.mp, cur = u.idx;
     for (const next of path) {
       const dir = g.dirTo(cur, next);
-      const c = dir < 0 ? Infinity : stepCost(state, cls, cur, dir, next);
+      const c = dir < 0 ? Infinity : Tactics.withZoc(stepCost(state, cls, cur, dir, next), zoc, next, mpMax(u));
       if (!isFinite(c) || c > mp + 1e-9) break;
       mp -= c; out.push(next); cur = next;
     }
@@ -459,7 +464,8 @@ const Engine = (() => {
       const dir = g.dirTo(u.idx, next);
       const foreignThere = hasForeign(occ, next, u.faction);
       let blocked = dir < 0 || foreignThere;
-      let cost = blocked ? Infinity : stepCost(state, cls, u.idx, dir, next);
+      const zoc = Tactics.zocFor(state, u, o.type);
+      let cost = blocked ? Infinity : Tactics.withZoc(stepCost(state, cls, u.idx, dir, next), zoc, next, mpMax(u));
       if (!isFinite(cost)) blocked = true;
       if (blocked) {
         if (foreignThere) { Intel.update(state); }
@@ -503,7 +509,7 @@ const Engine = (() => {
       // «Підпустити ближче» (запит гравця): засідка не стріляє, щойно ціль зайшла в дальність,
       // а чекає, поки та дійде до найближчої до засідника точки маршруту, яку пройде цієї
       // години. Якщо далі вона лише віддалятиметься (або зупиниться тут) — вогонь.
-      const ahead = pathAheadThisHour(state, u, o.path);
+      const ahead = pathAheadThisHour(state, u, o.path, zoc);
       const trigger = ambushers.some(w => ahead.every(i => g.dist(i, w.idx) >= g.dist(u.idx, w.idx)));
       ambushers.sort((a, b) => g.dist(a.idx, u.idx) - g.dist(b.idx, u.idx) || a.id - b.id);
       if (ambushers.length && trigger) {
@@ -527,6 +533,16 @@ const Engine = (() => {
           reason = `засідка! Першими відкрили вогонь ${names} — рух зупинено.`;
           break;
         }
+      }
+      // Реактивний вогонь оборони (07m_tactics.js): рух зривається, лише якщо підрозділ
+      // притиснуто, вибито або знищено
+      const react = Tactics.reactionFire(state, u, ahead);
+      if (react.fired.length) {
+        const names = react.fired.map(w => w.name).join(', ');
+        if (!state.units.includes(u)) return { moved, spent, reason: `реактивний вогонь оборони біля ${g.label(next)}.`, contact: react.fired, reacted: true };
+        contact = react.fired;
+        if (react.stop) { o.status = 'contact'; reason = `оборона противника (${react.fired.length}) відкрила вогонь — рух зупинено`; break; }
+        log(state, `${u.name}: під реактивним вогнем оборони в ${g.label(next)}, рух триває.`, 'warn', u.faction, [u.faction], { at: next, uid: u.id });
       }
       // Розвідка після кожного кроку: новий контакт зупиняє рух
       const fresh = Intel.stepUpdate(state, u, seenBefore);
@@ -571,7 +587,7 @@ const Engine = (() => {
     log(state, `Фаза: ${fname(f)}.`, 'phase', f, null);
     for (const u of state.units) {
       if (u.faction !== f) continue;
-      u.mp = mpMax(u);
+      u.mp = mpMax(u) * (Tactics.isPinned(u) ? CONFIG.tactics.pinned.mpShare : 1);   // притиснутий вогнем — половина години
       u.movedThisPhase = false;
       if (u.pendingOrder) {
         const po = u.pendingOrder; u.pendingOrder = null;
@@ -739,7 +755,7 @@ const Engine = (() => {
       const deadPenalty = !!(deadHere && deadHere.dead && deadHere.dead[u.faction] > 0);
       if (deadPenalty) u.morale = Math.max(0, u.morale - C.deadMoraleLoss);
       // мораль відновлюється без бою та контакту
-      if (!inCombat && !enemyAdj && !deadPenalty && u.morale < u.baseMorale) {
+      if (!inCombat && !enemyAdj && !deadPenalty && !Tactics.isolationStage(u) && u.morale < u.baseMorale) {
         const home = u.ethnic && Politics.homeFactor(state, u) < 1 ? CONFIG.population.militia.homeRecover : 0;
         // Командний пункт (запит гравця): у радіусі moraleRadius від свого діючого КП підрозділи
         // відновлюють мораль швидше — зв’язок зі штабом підтримує бойовий дух.
@@ -776,6 +792,7 @@ const Engine = (() => {
     }
     Combat.cleanup(state);
     Logistics.endOfHour(state);
+    Tactics.hour(state);
     Field.endOfHour(state);
     Recruit.endOfHour(state);
     Foreign.hourForeign(state);

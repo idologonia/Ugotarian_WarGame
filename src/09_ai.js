@@ -222,6 +222,7 @@ const AI = (() => {
           const dug = u.stance === 'defend' && u.fort > 0;
           if (ratio < (dug ? 0.35 : 0.7)) continue;
           score += Math.min(3, ratio);
+          if (pv.targetUnit != null && Tactics.flanker(state, u, c.e.idx, Combat.armorOf(Engine.unitById(state, pv.targetUnit)))) score += 1.5;   // перехресний вогонь
         }
         if (!c.e.visible) score -= 2;
         score -= c.d * 0.2;
@@ -237,7 +238,8 @@ const AI = (() => {
       if (ammo < 0.25) intensity = 'low';
       else if (ammo > 0.6 && (key || (ctx.focus.get(best.e.m.id) || 0) > 0)) intensity = 'high';
     }
-    let r = Combat.attack(state, u.id, best.target, intensity);
+    let r = level === 'hard' && worthAssault(ctx, u, best) ? Combat.assault(state, u.id, best.target) : null;
+    if (!ok(r)) r = Combat.attack(state, u.id, best.target, intensity);
     if (!ok(r) && intensity !== 'normal') r = Combat.attack(state, u.id, best.target, 'normal');
     if (!ok(r)) return false;
     ctx.stats.attacks++;
@@ -245,6 +247,17 @@ const AI = (() => {
     ctx.acted.add(u.id);
     refreshEnemies(ctx);
     return true;
+  }
+  // Штурм: сусідній ворог у пункті (або вже обстріляний цієї фази), прогноз на нашу користь.
+  // Тримач центру свого пункту позиції не кидає.
+  function worthAssault(ctx, u, c) {
+    const { state } = ctx;
+    if (!c.e.visible || c.d !== 1 || Logistics.supplyLevel(u) < 0.3 || Object.values(ctx.mem.holders || {}).includes(u.id)) return false;
+    if (state.map.settlement[c.e.idx] < 0 && !(ctx.focus.get(c.e.m.id) > 0)) return false;
+    const pv = Combat.previewAssault(state, u.id, c.target);
+    if (!pv.ok || (pv.breaks && pv.breaks.length)) return false;
+    const fc = Tactics.forecast(state, pv);
+    return !!fc && fc.ratio >= 1.3;
   }
   // Після бою картина змінюється (ворог відступив / знищений) — оновлюємо відомості
   function refreshEnemies(ctx) {
@@ -557,6 +570,7 @@ const AI = (() => {
   // Наближення до противника в пункті k на дальність свого вогню (1–2 гекси), з укриттям
   function closeIn(ctx, u, enemies, taken) {
     const { state, g } = ctx;
+    if (!enemies.length) { hold(ctx, u); return; }   // у гексі союзник або ворог щойно зник
     const e = enemies[u.id % Math.min(2, enemies.length)];
     const range = Math.max(1, Math.floor(Combat.maxRange(u, false, state) / CONFIG.hexMeters));
     const reach = Math.min(2, range);
@@ -580,7 +594,7 @@ const AI = (() => {
     const taken = new Set();
     for (const u of group) {
       if (u.mp <= 1e-9 && !u.order) continue;
-      if (Logistics.supplyLevel(u) < 0.3 && !visibleEnemyNear(ctx, u.idx, 2) && safe(ctx, 'поповнення', () => goResupply(ctx, u))) continue;
+      if ((Logistics.supplyLevel(u) < 0.3 || (u.isolated || 0) >= 12) && !visibleEnemyNear(ctx, u.idx, 2) && safe(ctx, 'поповнення', () => goResupply(ctx, u))) continue;
       if (safe(ctx, 'посадка', () => rideIfFar(ctx, u, s.s.center))) continue;
       const dist = g.dist(u.idx, s.s.center);
       if (wait && dist <= stageR + 1) {

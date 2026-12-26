@@ -355,6 +355,7 @@ const Logistics = (() => {
     if (err) return { ok: false, reason: err };
     const st = storesNear(state, u)[0];
     const got = resupplyFrom(state, u, st.stock, 1, { replacements: 0 });
+    Tactics.resetIsolation(u);
     spend(u);
     const t = gotText(got) || 'нічого не знадобилося або на складі порожньо';
     Engine.log(state, `${u.name}: поповнення на «${st.name}» — ${t}.`, 'order', u.faction);
@@ -483,7 +484,7 @@ const Logistics = (() => {
     for (const u of state.units.filter(x => x.faction === v.faction && x.idx === v.idx && x !== v)) {
       const got = resupplyFrom(state, u, stock, 1, {});
       const t = gotText(got);
-      if (t) lines.push(`${u.name}: ${t}`);
+      if (t) { lines.push(`${u.name}: ${t}`); Tactics.resetIsolation(u); }
     }
     // і собі пальне
     const own = resupplyFrom(state, v, stock, 1, {});

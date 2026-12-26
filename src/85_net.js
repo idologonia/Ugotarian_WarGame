@@ -16,7 +16,7 @@ const Net = (() => {
   const LOBBY = 'lobby';
   // Накази, що змінюють гру (той самий перелік перевіряє сервер — server/engine.js)
   const COMMANDS = [
-    'Engine.issueMoveOrder', 'Engine.setStance', 'Engine.deploy', 'Engine.cancelOrder', 'Engine.endPhase', 'Combat.attack',
+    'Engine.issueMoveOrder', 'Engine.setStance', 'Engine.deploy', 'Engine.cancelOrder', 'Engine.endPhase', 'Combat.attack', 'Combat.assault',
     'Transport.disembark', 'Transport.disembarkAll', 'Transport.board', 'Transport.splitSquad', 'Transport.merge', 'Transport.abandonVehicle',
     'Loot.loot', 'Loot.dropCargo', 'Loot.recoverDead',
     'Logistics.resupply', 'Logistics.pickupWounded', 'Logistics.loadItem', 'Logistics.loadFromStore', 'Logistics.issueFromCargo',

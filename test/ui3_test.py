@@ -24,7 +24,10 @@ with sync_playwright() as p:
     pg.click(f'[data-unit="{ids["pl"]}"]'); pg.wait_for_timeout(200)
     print('split disabled?', pg.locator('[data-act=split]').is_disabled())
     # next hour then split
-    for i in range(3): pg.click('#btnEndPhase'); pg.click('#btnBeginPhase')
+    # черговість фаз щогодини змінюється, тож крутимо, доки знову не ходитиме СВ у новій годині
+    for i in range(8):
+        pg.click('#btnEndPhase'); pg.click('#btnBeginPhase')
+        if pg.evaluate('()=>__state.time.turn>1&&Engine.phaseFaction(__state)===0'): break
     pg.click(f'[data-unit="{ids["pl"]}"]'); pg.wait_for_timeout(200)
     pg.click('[data-act=split]'); pg.wait_for_timeout(200)
     pg.screenshot(path=out('u4_split.png'))

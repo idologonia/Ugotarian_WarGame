@@ -78,7 +78,8 @@ const Combat = (() => {
     // незалежно від того, чия фракція її ставила (сукупний рівень усіх власників у гексі).
     if (!opts.advancing && state.map.wireLevel) c += (state.map.wireLevel[u.idx] || 0) * CONFIG.engineering.wire.cover;
     if (!opts.advancing && Logistics.facilityAt(state, u.idx).some(f => f.type === 'checkpoint' && f.owner === u.faction)) c += CONFIG.engineering.checkpoint.cover;
-    return Math.min(0.85, c + fort * C().fortCoverPerLevel * (opts.indirect ? C().indirectFortFactor : 1));
+    // фланговий вогонь і штурм: окопи, звернені в інший бік, захищають слабше
+    return Math.min(0.85, c + fort * (opts.flanked ? CONFIG.tactics.flank.fortFactor : 1) * C().fortCoverPerLevel * (opts.indirect ? C().indirectFortFactor : 1));
   }
 
   // Розрахунок вогню одного підрозділу
@@ -106,7 +107,7 @@ const Combat = (() => {
     }
     const roll = opts.roll != null ? opts.roll : 1;
     const heroMult = shooter.hero ? cfg.heroes.fireMult : 1;
-    const mult = int.effect * cfg.experienceFire[shooter.experience] * (0.5 + shooter.morale / 200) * (1 - shooter.suppression / 200) * (opts.mult || 1) * roll * heroMult;
+    const mult = int.effect * cfg.experienceFire[shooter.experience] * (0.5 + shooter.morale / 200) * (1 - shooter.suppression / 200) * (opts.mult || 1) * roll * heroMult * Tactics.supplyFireMult(shooter);
     let soft = 0, at = 0, sup = 0;
     const used = [];
     for (const x of list) {
@@ -346,7 +347,8 @@ const Combat = (() => {
   function resolveMult(cfg, u) { return cfg.experienceResolve ? (cfg.experienceResolve[u.experience] != null ? cfg.experienceResolve[u.experience] : 1) : 1; }
 
   // Перевірка моралі після бою: відступ, розсіювання, капітуляція
-  function moraleOutcome(state, u, opponent, lines) {
+  // yieldGround — програний ближній бій: підрозділ відходить, навіть якщо мораль ще вища за поріг
+  function moraleOutcome(state, u, opponent, lines, yieldGround) {
     const cfg = C();
     const grid = g(state);
     if (u.personnel.fit <= 0) return 'eliminated';
@@ -366,7 +368,7 @@ const Combat = (() => {
     };
     if (trySurrender()) return 'surrendered';
     const shaken = u.morale < retreatBelow && (u.lastLoss > 0 || u.morale < disperseBelow);
-    if (!shaken) return 'held';
+    if (!shaken && !yieldGround) return 'held';
     const r = findRetreatHex(state, u, opponent ? opponent.idx : u.idx);
     if (r.idx < 0) {
       u.surrounded = true;
@@ -383,8 +385,8 @@ const Combat = (() => {
       Engine.log(state, `ВІДСТУП: ${u.name} залишає ${grid.label(fromIdx)} — підрозділ розсіяний (мораль ${u.morale} < ${Math.round(disperseBelow)}). ${u.personnel.fit > 0 ? `Новий рубіж: ${grid.label(u.idx)}.` : 'Рештки підрозділу розсіяні на місці.'}`, 'alert', u.faction, [u.faction], { at: u.idx, uid: u.id });
       return 'dispersed';
     }
-    moveTo(state, u, r, lines, `мораль ${u.morale} < ${Math.round(retreatBelow)} — відступ`);
-    Engine.log(state, `ВІДСТУП: ${u.name} залишає позицію ${grid.label(fromIdx)} — мораль ${u.morale} < ${Math.round(retreatBelow)}. Новий рубіж: ${grid.label(u.idx)}.`, 'alert', u.faction, [u.faction], { at: u.idx, uid: u.id });
+    moveTo(state, u, r, lines, shaken ? `мораль ${u.morale} < ${Math.round(retreatBelow)} — відступ` : 'вибитий штурмом — відступ');
+    Engine.log(state, `ВІДСТУП: ${u.name} залишає позицію ${grid.label(fromIdx)} — ${shaken ? `мораль ${u.morale} < ${Math.round(retreatBelow)}` : `вибитий штурмом, мораль ${u.morale}`}. Новий рубіж: ${grid.label(u.idx)}.`, 'alert', u.faction, [u.faction], { at: u.idx, uid: u.id });
     return 'retreated';
   }
 
@@ -515,9 +517,13 @@ const Combat = (() => {
     if (u.attackedTurn === state.time.turn) return { ok: false, reason: 'Підрозділ уже вів бій цієї години.' };
     const indirect = hasIndirect(u);
     if (indirect && !Object.keys(u.weapons).some(m => CONFIG.weapons[m] && CONFIG.weapons[m].indirect && ready(u, m))) return { ok: false, reason: `Зброю навісного вогню треба спершу розгорнути (наказ «Розгорнути», ${CONFIG.deployShare * 100}% години).` };
-    if (!indirect && u.mp < Engine.mpMax(u) * cfg.attackMinMp - 1e-9) return { ok: false, reason: `Для атаки потрібно щонайменше ${cfg.attackMinMp * 100}% часу години (залишилось ${Engine.fmt(u.mp)} з ${Engine.mpMax(u)} ОР).` };
+    if (!indirect && !opts.reaction && u.mp < Engine.mpMax(u) * cfg.attackMinMp - 1e-9) return { ok: false, reason: `Для атаки потрібно щонайменше ${cfg.attackMinMp * 100}% часу години (залишилось ${Engine.fmt(u.mp)} з ${Engine.mpMax(u)} ОР).` };
     const tr = resolveTarget(state, u, target, opts);
     if (tr.error) return { ok: false, reason: tr.error };
+    if (opts.assault) {
+      const why = tr.unit ? Tactics.assaultReason(state, u, tr.unit) : 'Штурмувати можна лише виявленого противника в сусідньому гексі.';
+      if (why) return { ok: false, reason: why };
+    }
     const grid = g(state);
     const dist = grid.dist(u.idx, tr.hex);
     const meters = dist * CONFIG.hexMeters;
@@ -571,13 +577,34 @@ const Combat = (() => {
     const sid = state.map.settlement[tr.hex];
     if (sid >= 0) notes.push(`Ціль у населеному пункті ${state.map.settlements[sid].name}: можливі цивільні втрати й падіння підтримки${indirect ? ' (міни — утричі небезпечніші)' : ''}.`);
     return {
-      ok: true, unitId, target, hex: tr.hex, targetUnit: tr.unit ? tr.unit.id : null, marker: tr.marker || null, area: !!tr.area, areaObserved, zeroing, prepared: !!opts.ambushPosition,
+      ok: true, unitId, target, hex: tr.hex, targetUnit: tr.unit ? tr.unit.id : null, marker: tr.marker || null, area: !!tr.area, areaObserved, zeroing, prepared: !!opts.ambushPosition, reaction: !!opts.reaction, assault: !!opts.assault,
       dist, meters, indirect, intensity, freshness, weapons: list.map(x => ({ model: x.model, n: x.n, range: Math.round(x.range) })),
       ammo: fire.use, ammoText: ammoText(fire.use), notes, breaks
     };
   }
 
+  // Тактичні множники прямого вогню — одні й ті самі для бою і для прогнозу (Tactics.forecast)
+  function fireMods(state, a, d, pv) {
+    const K = CONFIG.tactics, out = { a: 1, d: 1, flanked: false, flanker: null, list: [] };
+    const add = (text, good) => out.list.push({ text, good });
+    if (pv.indirect) return out;
+    // «Спільний штаб» повстанців (07k_decisions.js): +вогонь по СВ поруч із союзником
+    const jm = typeof Decisions !== 'undefined' ? Decisions.fireMult(state, a, d) : 1;
+    if (jm !== 1) { out.a *= jm; add(`Спільний штаб: ваш вогонь ×${Engine.fmt(jm)}`, true); }
+    const fl = pv.reaction ? null : Tactics.flanker(state, a, d.idx, armorOf(d));
+    if (fl) { out.a *= K.flank.fire; out.flanked = true; out.flanker = fl; add(`Перехресний вогонь (${fl.name} з іншого боку): ×${Engine.fmt(K.flank.fire)}, окопи цілі діють наполовину`, true); }
+    if (pv.assault) { out.a *= K.assault.attacker; out.d *= K.assault.defender; out.flanked = true; add(`Ближній бій: ваш вогонь ×${Engine.fmt(K.assault.attacker)}, вогонь оборони ×${Engine.fmt(K.assault.defender)}`, true); }
+    const iso = Tactics.supplyFireMult(a);
+    if (iso !== 1) add(`Без постачання ${a.isolated} год: вогонь ×${Engine.fmt(iso)}`, false);
+    if (a.suppression >= 20) add(`Придушення атакуючого ${Math.round(a.suppression)}: вогонь ×${Engine.fmt(Math.round((1 - a.suppression / 200) * 100) / 100)}`, false);
+    return out;
+  }
+
   // -------------------------------------------------------------- атака
+  // Штурм сусіднього гекса: шквальний ближній бій; оборона відійшла — займаємо позицію
+  function previewAssault(state, unitId, target) { return previewAttack(state, unitId, target, 'high', { assault: true }); }
+  function assault(state, unitId, target) { return attack(state, unitId, target, 'high', { assault: true }); }
+
   function attack(state, unitId, target, intensity = 'normal', opts = {}) {
     const pv = previewAttack(state, unitId, target, intensity, opts);
     if (!pv.ok) return pv;
@@ -606,11 +633,12 @@ const Combat = (() => {
     // 1. Виявлення
     // prepared — вогонь із підготовленої засідки (наказ «Засідка»), сильніший за випадковий
     const prepared = !!pv.prepared;
-    const ambush = prepared || !Intel.isVisible(state, df, a.id);
+    const reaction = !!pv.reaction;      // реактивний вогонь оборони по маневру противника
+    const ambush = !reaction && (prepared || !Intel.isVisible(state, df, a.id));
     const dIntel = Intel.ensure(state)[af][d.id];
     step('1. Виявлення цілі', [
-      `${a.name} (${Engine.fname(af)}) атакує ${dIntel ? dIntel.label : 'противника'} — ${d.name} (${Engine.fname(df)}).`,
-      prepared ? `Підготовлена засідка: ${a.name} чекав у засідці й відкрив вогонь першим.` : ambush ? `Засідка: ${d.name} не виявив атакуючого заздалегідь.` : `${d.name} знав про присутність атакуючого.`
+      `${a.name} (${Engine.fname(af)}) ${pv.assault ? 'штурмує' : reaction ? 'з оборони обстрілює' : 'атакує'} ${dIntel ? dIntel.label : 'противника'} — ${d.name} (${Engine.fname(df)}).`,
+      reaction ? 'Реактивний вогонь: противник маневрував перед позиціями оборони.' : prepared ? `Підготовлена засідка: ${a.name} чекав у засідці й відкрив вогонь першим.` : ambush ? `Засідка: ${d.name} не виявив атакуючого заздалегідь.` : `${d.name} знав про присутність атакуючого.`
     ]);
     // 2. Дальність і видимість
     step('2. Дальність і лінія видимості', [
@@ -618,21 +646,21 @@ const Combat = (() => {
       `Зброя в межах дальності: ${pv.weapons.map(w => `${w.model} ×${w.n} (${w.range} м)`).join(', ')}.`
     ]);
     // 3. Місцевість і чисельність
-    const firingFromPositions = prepared || (a.stance === 'defend' && a.fort > 0);
+    const mods = fireMods(state, a, d, pv);
+    const firingFromPositions = !pv.assault && (prepared || reaction || (a.stance === 'defend' && a.fort > 0));
     const aCover = coverOf(state, a, { advancing: !firingFromPositions });
-    const dCover = coverOf(state, d, {});
+    const dCover = coverOf(state, d, { flanked: mods.flanked, advancing: reaction });
     step('3. Місцевість, укриття, чисельність', [
       `${d.name}: ${CONFIG.terrain[state.map.terrain[d.idx]].name}${d.fort ? `, обладнані позиції рівня ${d.fort}` : ''} — укриття ${Math.round(dCover * 100)}%. Боєздатних: ${d.personnel.fit}.`,
       `${a.name}: ${CONFIG.terrain[state.map.terrain[a.idx]].name}${firingFromPositions ? `, вогонь з позицій рівня ${a.fort}` : ', атака з маневром (укриття наполовину)'} — укриття ${Math.round(aCover * 100)}%. Боєздатних: ${a.personnel.fit}.`
-    ]);
+    ].concat(mods.list.map(m => m.text + '.')));
 
     // 4–5. Вогонь і втрати
     const aArmor = armorOf(a.embarked != null ? (Engine.unitById(state, a.embarked) || a) : a), dArmor = armorOf(d);
     const dCanReply = (Engine.canAct(d) && weaponsInRange(d, pv.dist, false, { state, targetArmor: aArmor }).length > 0) || Transport.passengers(state, d).some(p => p.personnel.fit > 0 && weaponsInRange(p, pv.dist, false, { state, targetArmor: aArmor }).length > 0);
     const dIntensity = 'normal';
-    const order = ambush ? 'attacker' : (d.stance === 'defend' && d.fort > 0 ? 'defender' : 'simultaneous');
-    // «Спільний штаб» повстанців (07k_decisions.js): +вогонь по СВ поруч із союзником
-    const jm = typeof Decisions !== 'undefined' ? Decisions.fireMult(state, a, d) : 1;
+    const order = ambush || reaction ? 'attacker' : (d.stance === 'defend' && d.fort > 0 ? 'defender' : 'simultaneous');
+    const jm = mods.a, dm = mods.d;
     const fireLines = [];
     const extraLines = [];
     const aHit = a.embarked != null ? (Engine.unitById(state, a.embarked) || a) : a;
@@ -643,22 +671,23 @@ const Combat = (() => {
     const fireDesc = (u, f) => `${u.name} (${f.intensity.toLowerCase()} вогонь, кидок ×${F(f.roll)}): ${f.used.filter(x => x.eff > 0 || x.at > 0).map(x => `${x.model} ×${x.n} → ${F(x.eff)}${x.at > 0 && isVehicle(d) ? ` / ПТ ${F(x.at)}` : ''}`).join('; ') || 'без ефекту'}. Сумарна ефективність ${F(f.soft)}${f.at > 0 ? `, протитанкова ${F(f.at)}` : ''}. Витрачено: ${ammoText(f.use)}.`;
     if (order === 'simultaneous') {
       fireA = groupFire(state, a, pv.dist, pv.intensity, { mult: jm, targetArmor: dArmor, roll: rollA });
-      fireD = dCanReply ? groupFire(state, d, pv.dist, dIntensity, { targetArmor: aArmor, roll: rollD }) : null;
+      fireD = dCanReply ? groupFire(state, d, pv.dist, dIntensity, { mult: dm, targetArmor: aArmor, roll: rollD }) : null;
       fireLines.push('Перший вогонь: обидві сторони відкривають вогонь одночасно.');
       resD = hitUnit(state, d, fireA, dCover, extraLines);
       if (fireD) resA = hitUnit(state, aHit, fireD, aHitCover, extraLines);
     } else if (order === 'attacker') {
-      const mA = prepared ? cfg.ambushPositionAttacker : cfg.ambushAttacker, mD = prepared ? cfg.ambushPositionDefender : cfg.ambushDefender;
+      const RX = CONFIG.tactics.reaction;
+      const mA = reaction ? RX.attacker : prepared ? cfg.ambushPositionAttacker : cfg.ambushAttacker, mD = reaction ? RX.defender : prepared ? cfg.ambushPositionDefender : cfg.ambushDefender;
       fireA = groupFire(state, a, pv.dist, pv.intensity, { mult: mA * jm, targetArmor: dArmor, roll: rollA });
-      fireLines.push(`Перший вогонь за атакуючим (${prepared ? 'підготовлена засідка' : 'засідка'}, вогонь ×${mA}).`);
+      fireLines.push(`Перший вогонь за атакуючим (${reaction ? 'реактивний вогонь' : prepared ? 'підготовлена засідка' : 'засідка'}, вогонь ×${mA}).`);
       resD = hitUnit(state, d, fireA, dCover, extraLines);
       if (dCanReply && d.personnel.fit > 0) {
-        fireD = groupFire(state, d, pv.dist, dIntensity, { mult: mD, targetArmor: aArmor, roll: rollD });
+        fireD = groupFire(state, d, pv.dist, dIntensity, { mult: mD * dm, targetArmor: aArmor, roll: rollD });
         fireLines.push(`${d.name} відповідає із запізненням (×${mD}).`);
         resA = hitUnit(state, aHit, fireD, aHitCover, extraLines);
       }
     } else {
-      fireD = dCanReply ? groupFire(state, d, pv.dist, dIntensity, { targetArmor: aArmor, roll: rollD }) : null;
+      fireD = dCanReply ? groupFire(state, d, pv.dist, dIntensity, { mult: dm, targetArmor: aArmor, roll: rollD }) : null;
       fireLines.push(`Перший вогонь за обороною: ${d.name} з підготовлених позицій відкриває вогонь першим.`);
       if (fireD) resA = hitUnit(state, aHit, fireD, aHitCover, extraLines);
       if (a.personnel.fit > 0) {
@@ -699,15 +728,27 @@ const Combat = (() => {
         u.personnel.missing += 0;
       }
     }
-    const outD = d.destroyed ? 'destroyed' : moraleOutcome(state, d, a, mLines);
+    // ближній бій: сторона, що програла, відчуває удар по моралі й може бути вибита з гекса
+    let yields = false;
+    if (pv.assault && aWin && !d.destroyed && d.personnel.fit > 0 && a.personnel.fit > 0) {
+      const A = CONFIG.tactics.assault;
+      const shock = Math.round(A.shock * cfg.experienceMorale[d.experience]);
+      d.morale = Math.max(0, d.morale - shock); mD.after = d.morale;
+      const odds = a.personnel.fit / Math.max(1, d.personnel.fit);
+      yields = d.morale < A.yieldMorale || (odds >= A.yieldOdds && !isVehicle(d));
+      mLines.push(`${d.name}: програний ближній бій — мораль −${shock} (${d.morale}); ${yields ? `позицію не втримати (${d.morale < A.yieldMorale ? `мораль нижча за ${A.yieldMorale}` : `перевага штурмової групи ${F(odds)}:1`})` : 'позицію втримано'}.`);
+    }
+    const outD = d.destroyed ? 'destroyed' : moraleOutcome(state, d, a, mLines, yields);
     const outA = a.destroyed ? 'destroyed' : moraleOutcome(state, a, d, mLines);
     if (outD === 'held' && outA === 'held') mLines.push('Обидві сторони утримують позиції, бій триває.');
     step('6. Мораль і результат', mLines);
 
     // Службові позначки
-    a.mp = 0; a.attackedTurn = turn; a.firedTurn = turn; a.combatTurn = turn; a.order = null;
-    if (a.embarked != null) { const v = Engine.unitById(state, a.embarked); if (v) { v.mp = 0; v.order = null; v.combatTurn = turn; v.firedTurn = turn; } }
-    for (const p of Transport.passengers(state, a)) { p.attackedTurn = turn; p.firedTurn = turn; p.combatTurn = turn; p.mp = 0; }
+    a.firedTurn = turn; a.combatTurn = turn;
+    if (reaction) a.reactTurn = turn;              // своєї атаки реактивний вогонь не витрачає
+    else { a.mp = 0; a.attackedTurn = turn; a.order = null; }
+    if (!reaction) { if (a.embarked != null) { const v = Engine.unitById(state, a.embarked); if (v) { v.mp = 0; v.order = null; v.combatTurn = turn; v.firedTurn = turn; } }
+    for (const p of Transport.passengers(state, a)) { p.attackedTurn = turn; p.firedTurn = turn; p.combatTurn = turn; p.mp = 0; } }
     if (!firingFromPositions && a.stance === 'observe') a.stance = 'none';
     d.combatTurn = turn; if (fireD) d.firedTurn = turn;
     gainXp(state, a, aWin ? 2 : 1); gainXp(state, d, dWin ? 2 : 1);
@@ -715,16 +756,37 @@ const Combat = (() => {
     R.result = { attacker: outA, defender: outD, lossA: resA.cas, lossD: resD.cas };
 
     // Журнал (видно обом учасникам)
-    Engine.log(state, `БІЙ: ${a.name} атакує ${d.name} (${pv.meters} м). Втрати: ${a.name} −${resA.cas}, ${d.name} −${resD.cas}. Мораль: ${mA.after} / ${mD.after}.`, 'combat', af, [af, df], { at: dIdx0, uid: [a.id, d.id] });
+    Engine.log(state, `${pv.assault ? 'ШТУРМ' : reaction ? 'РЕАКТИВНИЙ ВОГОНЬ' : 'БІЙ'}: ${a.name} ${pv.assault ? 'штурмує' : reaction ? 'обстрілює' : 'атакує'} ${d.name} (${pv.meters} м). Втрати: ${a.name} −${resA.cas}, ${d.name} −${resD.cas}. Мораль: ${mA.after} / ${mD.after}.`, 'combat', af, [af, df], { at: dIdx0, uid: [a.id, d.id] });
     for (const s of R.steps) for (const l of s.lines) Engine.log(state, '· ' + l, 'combatd', af, [af, df]);
     state.lastCombat = R;
     cleanup(state);
+    if (pv.assault) R.result.advanced = advance(state, a, dIdx0, outA, R);
     Intel.update(state);
     // тривога для того, кого атакували
     const seenA = Intel.ensure(state)[df][a.id];
-    Engine.log(state, `ПІД ВОГНЕМ: ${d.name} у ${grid.label(dIdx0)} — ${ambush ? 'засідка, ' : ''}атакував ${seenA ? seenA.label : 'невиявлений противник'}. Втрати −${resD.cas}${resD.destroyed ? ', машину знищено' : ''}, мораль ${mD.after}${OUTCOME[outD] ? ' — ' + OUTCOME[outD] : ''}.`, 'alert', df, [df], { at: d.idx >= 0 ? d.idx : dIdx0, uid: d.id });
+    Engine.log(state, `ПІД ВОГНЕМ: ${d.name} у ${grid.label(dIdx0)} — ${pv.assault ? 'штурм, ' : ambush ? 'засідка, ' : ''}атакував ${seenA ? seenA.label : 'невиявлений противник'}. Втрати −${resD.cas}${resD.destroyed ? ', машину знищено' : ''}, мораль ${mD.after}${OUTCOME[outD] ? ' — ' + OUTCOME[outD] : ''}.`, 'alert', df, [df], { at: d.idx >= 0 ? d.idx : dIdx0, uid: d.id });
     Engine.snapshot(state, a);
     return { ok: true, report: R };
+  }
+
+  // Після вдалого штурму: гекс порожній — штурмова група займає його (і може одразу впоратися
+  // з трофеями; контроль, як завжди, — утримати гекс до кінця години)
+  function advance(state, a, to, outA, R) {
+    const grid = g(state);
+    const from = a.idx;
+    const note = t => R.steps.push({ title: '7. Заняття позиції', lines: [t] });
+    if (!state.units.includes(a) || outA !== 'held' || a.personnel.fit <= 0) { note('Штурмова група не може просунутися.'); return false; }
+    if (Engine.unitsAt(state, to).some(e => e.faction !== a.faction && e.embarked == null)) { note(`Гекс ${grid.label(to)} ще утримує противник.`); return false; }
+    const cost = Engine.stepCost(state, Engine.moveClass(a), from, grid.dirTo(from, to), to);
+    if (a.vehicle && !Transport.burnFuel(state, a, cost)) { note('Немає пального, щоб просунутися.'); return false; }
+    a.idx = to; a.fort = 0; a.stance = 'none'; a.movedTurn = state.time.turn; a.movedThisPhase = true;
+    if (!a.vehicle) a.deployed = false;
+    if (a.carrying && a.carrying.length) Transport.syncPassengers(state, a);
+    const mine = Mines.checkTrigger(state, a);
+    note(`${a.name}: займає позицію ${grid.label(to)}.${mine ? ` Мінне поле: ${mine.lines.join('; ')}.` : ''}`);
+    Engine.log(state, `${a.name}: після штурму займає позицію ${grid.label(to)}.`, 'combat', a.faction, [a.faction], { at: to, uid: a.id });
+    if (mine) cleanup(state);
+    return true;
   }
 
   const OUTCOME = { retreated: 'відступив', dispersed: 'розсіявся', surrendered: 'капітулював', eliminated: 'знищений', destroyed: 'знищений', surrounded: 'в оточенні' };
@@ -941,5 +1003,5 @@ const Combat = (() => {
     return out;
   }
 
-  return { fireZone, ready, needsDeploy, rangeOf, moraleAfter, previewAttack, attack, computeFire, groupFire, inflict, applyDamage, coverOf, weaponsInRange, maxRange, hasIndirect, cleanup, armorOf, findRetreatHex, surrender, heroCheck };
+  return { fireZone, ready, needsDeploy, rangeOf, moraleAfter, previewAttack, attack, previewAssault, assault, fireMods, computeFire, groupFire, inflict, applyDamage, coverOf, weaponsInRange, maxRange, hasIndirect, cleanup, armorOf, findRetreatHex, surrender, heroCheck };
 })();

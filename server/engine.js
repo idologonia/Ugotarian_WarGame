@@ -25,7 +25,7 @@ const SRC = path.join(__dirname, '..', 'src');
 function loadEngine() {
   const files = fs.readdirSync(SRC).filter(f => f.endsWith('.js') && !f.startsWith('9') && !f.startsWith('85')).sort();
   const code = files.map(f => fs.readFileSync(path.join(SRC, f), 'utf8')).join('\n') +
-    '\n;({CONFIG,Engine,Intel,Combat,Transport,Loot,Logistics,Politics,Field,Recruit,Foreign,Mines,Air,Decisions,Civil,AI,SaveSystem,View,Scenario})';
+    '\n;({CONFIG,Engine,Intel,Combat,Transport,Loot,Logistics,Politics,Field,Recruit,Foreign,Mines,Air,Decisions,Civil,AI,SaveSystem,View,Scenario,Tactics})';
   const ctx = vm.createContext({ console: { log() {}, warn() {}, error: (...a) => process.stderr.write(a.join(' ') + '\n') }, Math, JSON, Date });
   return vm.runInContext('"use strict";\n' + code, ctx, { filename: 'yugotaria-engine.js' });
 }
@@ -33,7 +33,7 @@ const E = loadEngine();
 
 // Накази гравця: перевіряємо фазу, білий список і що підрозділ / сторона — свої
 const UNIT_FIRST = new Set([
-  'Engine.issueMoveOrder', 'Engine.setStance', 'Engine.deploy', 'Engine.cancelOrder', 'Combat.attack',
+  'Engine.issueMoveOrder', 'Engine.setStance', 'Engine.deploy', 'Engine.cancelOrder', 'Combat.attack', 'Combat.assault',
   'Transport.disembark', 'Transport.disembarkAll', 'Transport.board', 'Transport.splitSquad', 'Transport.merge', 'Transport.abandonVehicle',
   'Loot.loot', 'Loot.dropCargo', 'Loot.recoverDead',
   'Logistics.resupply', 'Logistics.pickupWounded', 'Logistics.loadItem', 'Logistics.loadFromStore', 'Logistics.issueFromCargo',
@@ -84,6 +84,7 @@ function command(st, f, mod, fn, args) {
     if (!u || u.faction !== f) return { ok: false, reason: 'Це не ваш підрозділ.' };
     if (key === 'Transport.merge' || key === 'Transport.board') { const v = E.Engine.unitById(st, args[1]); if (!v || v.faction !== f) return { ok: false, reason: 'Це не ваш підрозділ.' }; }
     // службові прапорці атаки (стрільба поза фазою, засідка) гравцю недоступні
+    if (key === 'Combat.assault') args.length = Math.min(args.length, 2);
     if (key === 'Combat.attack') args[3] = args[3] && args[3].suppress ? { suppress: true } : {};
   }
   if (FACTION_FIRST.has(key) && args[0] !== f) return { ok: false, reason: 'Можна діяти лише від імені своєї сторони.' };
